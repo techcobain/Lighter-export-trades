@@ -6,7 +6,7 @@ const { test } = require('node:test');
 
 const source = readFileSync(resolve(__dirname, '../static/trade-export.js'), 'utf8');
 const genesis = Date.UTC(2025, 0, 17);
-const windowMs = 180 * 86400000;
+const windowMs = 365 * 86400000;
 
 function createExporter(handler, method = 'fetchTrades') {
     const calls = [];
@@ -76,10 +76,11 @@ function processedFunding(rows) {
     };
 }
 
-test('funding uses 90-day ranges on Core and RH and deduplicates only matching payments', async () => {
+const fmt = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+
+test('funding uses one all-sides export per 90-day range on Core and RH and keeps only in-range rows', async () => {
     const fundingWindow = 90 * 86400000;
     for (const apiBase of ['https://mainnet.zklighter.elliot.ai', 'https://api.rh.lighter.xyz']) {
-        let count = 0;
         const ranges = [];
         const exporter = createExporter((url, options) => {
             if (url.startsWith('https://')) {
@@ -88,29 +89,80 @@ test('funding uses 90-day ranges on Core and RH and deduplicates only matching p
                 assert.equal(parsed.pathname, '/api/v1/export');
                 assert.equal(parsed.searchParams.get('type'), 'funding');
                 assert.equal(parsed.searchParams.get('account_index'), '42');
+                assert.equal(parsed.searchParams.get('side'), 'all');
                 assert.equal(options.headers.Authorization, 'ro:test-only');
                 ranges.push([Number(parsed.searchParams.get('start_timestamp')), Number(parsed.searchParams.get('end_timestamp'))]);
-                count++;
                 return response({ code: 200, data_url: 'https://storage.test/file' });
             }
             assert.equal(url, '/api/process-fundings-export');
-            assert.deepEqual(JSON.parse(options.body), { data_url: 'https://storage.test/file' });
             assert.ok(!JSON.stringify(options).includes('ro:test-only'));
-            return response(processedFunding([
-                ['TTWO', 'long', '2026-01-01 16:00:00'],
-                ['TTWO', 'short', '2026-01-01 16:00:00'],
-                ['ETH', 'long', '2026-01-01 16:00:00'],
-                ['BTC', 'long', `2025-01-2${count} 16:00:00`],
-            ]));
+            // A cached file can include rows outside the requested range.
+            const [start, end] = ranges.at(-1);
+            return response(processedFunding([['TTWO', 'long', fmt(start)], ['TTWO', 'long', fmt(end)], ['TTWO', 'long', fmt(end + 86400000)]]));
         }, 'fetchFundings');
         const end = genesis + fundingWindow * 2 + 1;
         const result = await exporter.run({ apiBase, fromTimestamp: genesis - 1000, toTimestamp: end });
         assert.deepEqual(ranges, [[end - fundingWindow, end], [end - 2 * fundingWindow, end - fundingWindow], [genesis, end - 2 * fundingWindow]]);
-        assert.equal(result.fundings.length, 6);
-        assert.equal(result.raw_fundings.length, 6);
+        // Adjacent ranges share boundary seconds; the last range starts and ends in the genesis second.
+        assert.deepEqual(Array.from(result.raw_fundings, row => row.Date), [end, end - fundingWindow, genesis].map(fmt));
+        assert.equal(result.fundings.length, 3);
         assert.equal(result.fundings[0].rate_percent, '0.000004');
         assert.deepEqual(exporter.sleeps, [3500, 3500]);
     }
+});
+
+function fundingGapExporter({ exportRows, probe, pages }) {
+    const queries = [];
+    const exporter = createExporter((url, options) => {
+        if (url === '/api/process-fundings-export') return response(processedFunding(exportRows));
+        const parsed = new URL(url);
+        if (parsed.pathname === '/api/v1/export') return response({ code: 200, data_url: 'https://storage.test/file' });
+        if (parsed.pathname === '/api/v1/orderBookDetails') return response({ code: 200, order_book_details: [{ market_id: 7, symbol: 'TTWO' }] });
+        assert.equal(parsed.pathname, '/api/v1/positionFunding');
+        assert.equal(options.headers.Authorization, 'ro:test-only');
+        const query = Object.fromEntries(parsed.searchParams);
+        queries.push(query);
+        if (query.limit === '1') return response({ code: 200, position_fundings: probe });
+        return response({ code: 200, ...pages[query.cursor || 'first'] });
+    }, 'fetchFundings');
+    return { exporter, queries };
+}
+
+test('funding fills a stale or truncated export from paginated funding history', async () => {
+    const start = genesis, end = genesis + 10 * 86400000;
+    const earliest = genesis + 5 * 86400000;
+    const item = (ms, marketId, change) => ({ timestamp: ms / 1000, market_id: marketId, funding_id: ms, change, rate: '0.000004',
+        position_size: '0.0491', position_side: 'long' });
+    const { exporter, queries } = fundingGapExporter({
+        exportRows: [['TTWO', 'long', fmt(earliest)]],
+        probe: [item(start, 7, '-0.000039')],
+        pages: {
+            first: { position_fundings: [item(earliest, 7, '-0.000039'), item(start + 3600000, 7, '-0.000039')], next_cursor: 'c2' },
+            c2: { position_fundings: [item(start, 7, '-0.000039'), item(start + 7200000, 99, '0.000001')] },
+        },
+    });
+    const result = await exporter.run({ fromTimestamp: start, toTimestamp: end });
+    assert.equal(queries[0].end_timestamp, String(earliest / 1000 - 1));
+    assert.equal(queries[1].start_timestamp, String(start / 1000));
+    assert.equal(queries[1].end_timestamp, String(earliest / 1000));
+    assert.equal(queries[2].cursor, 'c2');
+    assert.equal(result.raw_fundings.length, 4);
+    assert.ok(result.raw_fundings.some(row => row.Market === 'Market #99' && row.Payment === '0.000001' && row.Rate === '0.000004%'));
+    assert.equal(result.fundings.filter(row => row.datetime_utc === `${fmt(earliest)} UTC`).length, 1);
+});
+
+test('funding skips the gap fill when the range before the earliest payment is empty, and always fills a capped export', async () => {
+    const start = genesis, end = genesis + 10 * 86400000, earliest = genesis + 5 * 86400000;
+    const complete = fundingGapExporter({ exportRows: [['TTWO', 'long', fmt(earliest)]], probe: [], pages: {} });
+    assert.equal((await complete.exporter.run({ fromTimestamp: start, toTimestamp: end })).raw_fundings.length, 1);
+    assert.equal(complete.queries.length, 1);
+    const capped = fundingGapExporter({
+        exportRows: Array.from({ length: 30000 }, (_, i) => [`M${i}`, 'long', fmt(earliest)]),
+        probe: [],
+        pages: { first: { position_fundings: [{ timestamp: start / 1000, market_id: 7, change: '1', rate: '0', position_size: '1', position_side: 'long' }] } },
+    });
+    assert.equal((await capped.exporter.run({ fromTimestamp: start, toTimestamp: end })).raw_fundings.length, 30001);
+    assert.ok(capped.queries.every(query => query.limit !== '1'));
 });
 
 test('funding splits capped ranges and rejects failed later exports', async () => {
@@ -118,17 +170,17 @@ test('funding splits capped ranges and rejects failed later exports', async () =
     const exporter = createExporter(url => {
         if (url.startsWith('https://')) return response({ code: 200, data_url: 'https://storage.test/file' });
         count++;
-        return response(count === 1 ? { success: true, limit_reached: true }
-            : processedFunding([['TTWO', 'long', `2025-01-2${count} 16:00:00`]]));
+        return response(count === 1 ? { success: true, limit_reached: true } : processedFunding([[`M${count}`, 'long', fmt(genesis)]]));
     }, 'fetchFundings');
     assert.equal((await exporter.run({ fromTimestamp: genesis, toTimestamp: genesis + 1000 })).fundings.length, 2);
     assert.equal(count, 3);
     let exports = 0;
     const failed = createExporter(url => {
-        if (!url.startsWith('https://')) return response(processedFunding([['TTWO', 'long', '2025-01-20 16:00:00']]));
+        if (!url.startsWith('https://')) return response(processedFunding([['TTWO', 'long', fmt(genesis + 90 * 86400000 + 1)]]));
         return ++exports === 1 ? response({ code: 200, data_url: 'https://storage.test/file' }) : response({}, 500);
     }, 'fetchFundings');
     await assert.rejects(failed.run({ fromTimestamp: genesis, toTimestamp: genesis + 90 * 86400000 + 1 }), /HTTP 500/);
+    assert.equal(exports, 2);
 });
 
 test('funding handles empty exports and bounded rate-limit retries', async () => {
@@ -139,6 +191,15 @@ test('funding handles empty exports and bounded rate-limit retries', async () =>
     const failed = createExporter(() => response({}, 405), 'fetchFundings');
     await assert.rejects(failed.run({ fromTimestamp: genesis, toTimestamp: genesis + 1000 }), /HTTP 405/);
     assert.equal(failed.calls.length, 6);
+});
+
+test('shows sanitized storage failures from our server without exposing upstream API messages', async () => {
+    const detail = 'Lighter returned a trade export link, but the file is missing from storage (HTTP 404) after retries. Please fetch again.';
+    const exporter = createExporter(url => response(url.startsWith('https://')
+        ? { code: 200, data_url: 'https://storage.test/file' } : { detail }, url.startsWith('https://') ? 200 : 502));
+    await assert.rejects(exporter.run({ fromTimestamp: genesis, toTimestamp: genesis + 1000 }), error => error.message === detail);
+    const upstream = createExporter(() => response({ detail: 'private API message' }, 502));
+    await assert.rejects(upstream.run({ fromTimestamp: genesis, toTimestamp: genesis + 1000 }), error => !error.message.includes('private'));
 });
 
 test('complete history spans multiple ranges and deduplicates boundary trades', async () => {
@@ -153,12 +214,12 @@ test('complete history spans multiple ranges and deduplicates boundary trades', 
         }
         return response(processed([exports, 999]));
     });
-    const end = genesis + windowMs * 2 + 1000;
+    const end = genesis + windowMs + 1000;
     const result = await exporter.run({ toTimestamp: end });
-    assert.deepEqual(ranges, [[end - windowMs, end], [end - 2 * windowMs, end - windowMs], [genesis, end - 2 * windowMs]]);
-    assert.equal(result.trades.length, 4);
-    assert.equal(result.raw_trades.length, 4);
-    assert.equal(exporter.sleeps.length, 2);
+    assert.deepEqual(ranges, [[end - windowMs, end], [genesis, end - windowMs]]);
+    assert.equal(result.trades.length, 3);
+    assert.equal(result.raw_trades.length, 3);
+    assert.equal(exporter.sleeps.length, 1);
 });
 
 test('splits capped ranges without accepting truncated data', async () => {

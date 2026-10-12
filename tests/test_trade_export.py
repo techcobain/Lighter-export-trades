@@ -126,6 +126,24 @@ class TradeExportTests(unittest.TestCase):
                     self.assertNotIn("secret", response.text)
                     self.assertEqual(response.status_code, 200 if status == 200 and content.startswith("Market") else 502)
 
+    def test_missing_storage_object_is_retried_until_available_with_bounded_wait(self):
+        url = f"https://{main.EXPORT_DOWNLOAD_HOST}/file.csv?signature=secret"
+        with TestClient(main.app) as client:
+            for eventual_success in (True, False):
+                mock_client = AsyncMock()
+                mock_client.__aenter__.return_value = mock_client
+                missing = httpx.Response(404, text="NoSuchKey", request=httpx.Request("GET", url))
+                available = httpx.Response(200, text=export_csv([PERP]), request=httpx.Request("GET", url))
+                mock_client.get.side_effect = [missing, available] if eventual_success else [missing] * main.EXPORT_DOWNLOAD_ATTEMPTS
+                with patch("main.httpx.AsyncClient", return_value=mock_client), patch("main.asyncio.sleep", new_callable=AsyncMock) as wait:
+                    response = client.post("/api/process-trades-export", json={"data_url": url})
+                self.assertEqual(response.status_code, 200 if eventual_success else 502)
+                self.assertEqual(mock_client.get.await_count, 2 if eventual_success else main.EXPORT_DOWNLOAD_ATTEMPTS)
+                self.assertEqual(wait.await_count, 1 if eventual_success else main.EXPORT_DOWNLOAD_ATTEMPTS - 1)
+                self.assertNotIn("secret", response.text)
+                if not eventual_success:
+                    self.assertIn("missing from storage (HTTP 404)", response.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,10 @@
 Lighter Trades Fetcher - Fetch and export trading history from Lighter exchange.
 """
 
+import asyncio
 import csv
 import io
+import logging
 import math
 import re
 import time
@@ -28,6 +30,8 @@ EXPORT_DOWNLOAD_HOST_PATTERN = re.compile(
     r"zklighter-[a-z0-9-]*data-export[a-z0-9-]*\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com"
 )
 EXPORT_ROW_LIMIT = 1_000_000
+EXPORT_DOWNLOAD_ATTEMPTS = 7
+logger = logging.getLogger(__name__)
 
 ENDPOINT_RATE_LIMITS = {
     "/api/lookup-accounts": {"requests": 20, "window": 60},
@@ -401,12 +405,28 @@ async def download_export(request: ProcessExportRequest, processor, label: str):
 
     try:
         async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
-            response = await client.get(request.data_url)
-            response.raise_for_status()
+            for attempt in range(EXPORT_DOWNLOAD_ATTEMPTS):
+                response = await client.get(request.data_url)
+                # Large exports can return a link before the storage object exists.
+                # Retry only transient storage statuses, never redirects or denied access.
+                if response.status_code not in (404, 429, 500, 502, 503, 504) or attempt == EXPORT_DOWNLOAD_ATTEMPTS - 1:
+                    response.raise_for_status()
+                    break
+                if attempt == 0:
+                    logger.warning("%s export file unavailable (HTTP %s); retrying storage download", label, response.status_code)
+                await asyncio.sleep(min(2 ** attempt, 15))
         return processor(response.content.decode("utf-8-sig"))
-    except httpx.HTTPError:
+    except httpx.HTTPStatusError as exc:
+        logger.warning("%s export storage returned HTTP %s", label, exc.response.status_code)
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=502, detail=f"Lighter returned a {label} export link, but the file is missing from storage (HTTP 404) after retries. Please fetch again.") from None
+        raise HTTPException(status_code=502, detail=f"Export storage returned HTTP {exc.response.status_code}. Please fetch again.") from None
+    except httpx.HTTPError as exc:
+        # Do not log exception text: it can contain the signed download URL.
+        logger.warning("%s export download failed: %s", label, type(exc).__name__)
         raise HTTPException(status_code=502, detail=f"Failed to download {label} export. Please fetch again.")
-    except (ValueError, csv.Error, OverflowError):
+    except (ValueError, csv.Error, OverflowError) as exc:
+        logger.warning("%s export CSV processing failed: %s", label, type(exc).__name__)
         raise HTTPException(status_code=502, detail=f"Invalid {label} export data")
 
 
